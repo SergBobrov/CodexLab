@@ -1,0 +1,113 @@
+name: Verify Codex lab
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - codex/lab-verification
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Verify API behavior and persistence
+        run: |
+          set -euo pipefail
+
+          start_server() {
+            python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 > /tmp/codex-lab-uvicorn.log 2>&1 &
+            SERVER_PID=$!
+            for attempt in {1..30}; do
+              if curl -fsS http://127.0.0.1:8000/health >/dev/null; then
+                return 0
+              fi
+              sleep 1
+            done
+            cat /tmp/codex-lab-uvicorn.log
+            return 1
+          }
+
+          start_server
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+
+          python - <<'PY'
+          import json
+          from urllib.request import Request, urlopen
+
+          BASE = "http://127.0.0.1:8000"
+
+          def call(path, method="GET"):
+              request = Request(BASE + path, method=method)
+              with urlopen(request) as response:
+                  return json.load(response)
+
+          all_tasks = call("/tasks")
+          assert len(all_tasks) == 4, all_tasks
+
+          open_tasks = call("/tasks?status=open")
+          assert {task["id"] for task in open_tasks} == {1, 3, 4}, open_tasks
+          assert all(task["status"] == "open" for task in open_tasks)
+
+          done_tasks = call("/tasks?status=done")
+          assert {task["id"] for task in done_tasks} == {2}, done_tasks
+          assert all(task["status"] == "done" for task in done_tasks)
+
+          search_cases = {
+              "/tasks?q=launch": {1},
+              "/tasks?q=LAUNCH": {1},
+              "/tasks?q=report": {4},
+              "/tasks?q=OAUTH": {2},
+              "/tasks?status=open&q=PLAN": {3},
+              "/tasks?status=done&q=launch": set(),
+          }
+          for path, expected_ids in search_cases.items():
+              result = call(path)
+              assert {task["id"] for task in result} == expected_ids, (path, result)
+
+          completed = call("/tasks/1/complete", method="POST")
+          assert completed["status"] == "done", completed
+          assert completed["completed_at"] is not None, completed
+
+          reloaded = call("/tasks/1")
+          assert reloaded["status"] == "done", reloaded
+          assert reloaded["completed_at"] == completed["completed_at"], reloaded
+
+          print(json.dumps({
+              "all_tasks": len(all_tasks),
+              "open_ids": sorted(task["id"] for task in open_tasks),
+              "done_ids_before_completion": sorted(task["id"] for task in done_tasks),
+              "search_cases": "all passed",
+              "completed_task": reloaded,
+          }, indent=2))
+          PY
+
+          kill "$SERVER_PID"
+          wait "$SERVER_PID" || true
+          start_server
+
+          python - <<'PY'
+          import json
+          from urllib.request import urlopen
+
+          with urlopen("http://127.0.0.1:8000/tasks/1") as response:
+              task = json.load(response)
+
+          assert task["status"] == "done", task
+          assert task["completed_at"] is not None, task
+          print("Persistence after application restart: passed")
+          print(json.dumps(task, indent=2))
+          PY
